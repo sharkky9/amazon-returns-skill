@@ -82,10 +82,11 @@ Sequential, not parallel — simpler and still cheap. (Parallel via `BU_NAME=wor
 
 The flow is aggressively restrictive about shipping methods — **free only, ever**. The whitelist (in `amazon_returns/flow.py :: FREE_METHOD_WHITELIST`) is ordered by preference:
 
-1. **The UPS Store / UPS Store Dropoff** — preferred when offered free (generates QR code on the confirmation page). Historically was always free; Amazon now sometimes charges $6.99 for it, in which case we skip.
-2. **Whole Foods** — free, generates a QR code on the confirmation page. If a specific Whole Foods location picker appears, it prefers the location set in `WHOLE_FOODS_LOCATION_HINT` (common.py).
-3. **Amazon Stores Dropoff** — free, QR code.
-4. **Staples Dropoff** — free, QR code.
+1. **Whole Foods** — free, generates a QR code on the confirmation page. If a specific Whole Foods location picker appears, it prefers the location set in `WHOLE_FOODS_LOCATION_HINT` (common.py).
+2. **FedEx Office Dropoff** — preferred when offered free (no box or label needed).
+3. **The UPS Store / UPS Store Dropoff** — fallback when offered free. Historically was always free; Amazon now sometimes charges $6.99 for it, in which case we skip.
+4. **Amazon Stores Dropoff** — free, QR code.
+5. **Staples Dropoff** — free, QR code.
 
 Anything not on this whitelist — even if free — is rejected. Any option with a $ fee is rejected unconditionally. If no whitelisted free option is available, the flow raises and the item is flagged as `failed` for the user to resolve manually. **Never** edit the flow to select a paid option.
 

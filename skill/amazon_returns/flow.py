@@ -47,9 +47,10 @@ from .common import (
 # auto-selected even if no free option is offered. Reorder or prune to taste.
 FREE_METHOD_WHITELIST = [
     # Text contains (lowercased) — ordered by user preference
-    "the ups store",           # preferred #1 (may be paid on some orders — we check "FREE")
+    "whole foods",              # preferred #1
+    "fedex",                    # preferred #2
+    "the ups store",            # fallback (may be paid on some orders — we check "FREE")
     "ups store dropoff",
-    "whole foods",             # preferred #2 (emails-and-renders QR)
     "amazon stores",
     "staples",
 ]
@@ -198,15 +199,31 @@ def _click_pill_by_text(text: str) -> bool:
 
 
 def _click_visible_text(text: str, tags: str = "a, button, span, div, input") -> bool:
-    """Click the first visible element matching exact innerText/value."""
+    """Click the visible element matching exact innerText/value.
+
+    querySelectorAll returns ancestors before descendants in document order,
+    so a naive `.find()` over a wrapping <div>/<span> would match the outer
+    container instead of the real clickable leaf — and that wrapper's
+    bounding rect can be collapsed or positioned somewhere unrelated,
+    sending the coord click off to a bogus part of the page. Prefer the
+    deepest (most-nested) match instead, same fix as `_click_pill_by_text`'s
+    fallback path."""
     needle = json.dumps(text)
     js_fn = f"""
       (function() {{
         const all = Array.from(document.querySelectorAll({json.dumps(tags)}));
-        return all.find(el => {{
+        const matches = all.filter(el => {{
           const t = (el.innerText || el.value || '').trim();
           return t === {needle} && el.offsetParent && el.children.length < 4;
-        }}) || null;
+        }});
+        if (!matches.length) return null;
+        let best = matches[0], bestDepth = -1;
+        for (const el of matches) {{
+          let d = 0, p = el;
+          while (p) {{ d++; p = p.parentElement; }}
+          if (d > bestDepth) {{ bestDepth = d; best = el; }}
+        }}
+        return best;
       }})()
     """
     return _coord_click_first_visible(js_fn, f"text:{text}")
@@ -246,14 +263,24 @@ def _click_sidebar_button(exact_text: str, wait_after: float = 3.0) -> bool:
 
     Used for buttons without the rex-actor event_type (e.g. the refund-method
     Continue, the Confirm-your-return button, the keep-item modal buttons).
-    """
+
+    Prefers the deepest (most-nested) match — see `_click_visible_text` for
+    why a naive first-match-in-document-order pick is wrong here."""
     js_fn = f"""
       (function() {{
         const all = Array.from(document.querySelectorAll('a, button, span, div, input'));
-        return all.find(el => {{
+        const matches = all.filter(el => {{
           const t = (el.innerText || el.value || '').trim();
           return t === {json.dumps(exact_text)} && el.offsetParent && el.children.length < 4;
-        }}) || null;
+        }});
+        if (!matches.length) return null;
+        let best = matches[0], bestDepth = -1;
+        for (const el of matches) {{
+          let d = 0, p = el;
+          while (p) {{ d++; p = p.parentElement; }}
+          if (d > bestDepth) {{ bestDepth = d; best = el; }}
+        }}
+        return best;
       }})()
     """
     if _coord_click_first_visible(js_fn, f"sidebar:{exact_text}"):
@@ -275,6 +302,45 @@ def _open_return_url(return_url: str) -> None:
     wait_for_load(timeout=25)
     wait(2)
     assert_ready_for_amazon()
+
+
+# ---------- Step 1b: quantity picker (multi-quantity line items) ----------
+
+def _handle_quantity_picker() -> bool:
+    """Amazon sometimes shows a 'How many of this item are you returning?'
+    page before the reason page, for line items with quantity > 1 available.
+    Selects the maximum available quantity in each dropdown present (return
+    everything eligible, not just one unit), then clicks Continue.
+    Returns True if the page was present and handled."""
+    has_picker = js(r"""
+    (() => {
+      return document.querySelectorAll('select[id$="quantity-dropdown-widget-native"]').length > 0;
+    })()
+    """)
+    if not has_picker:
+        return False
+    js(r"""
+    (() => {
+      const sels = document.querySelectorAll('select[id$="quantity-dropdown-widget-native"]');
+      for (const sel of sels) {
+        let best = null, bestN = -1;
+        for (const opt of sel.options) {
+          const n = parseInt(opt.text.trim(), 10);
+          if (!isNaN(n) && n > bestN) { bestN = n; best = opt; }
+        }
+        if (best) {
+          sel.value = best.value;
+          sel.dispatchEvent(new Event('change', {bubbles: true}));
+        }
+      }
+    })()
+    """)
+    wait(0.5)
+    if not _click_visible_text("Continue"):
+        raise fail("Quantity picker Continue not clickable.", "quantity_continue_missing")
+    wait_for_load(timeout=15)
+    wait(1)
+    return True
 
 
 # ---------- Step 2: select the item by name match ----------
@@ -393,20 +459,25 @@ def _is_returnless_refund_page() -> bool:
 
 
 def _skip_make_it_right() -> None:
-    """Dismiss the "How can we make it right?" product-support interstitial.
+    """Dismiss "How can we make it right?" / "Get Product Support" upsell
+    interstitials. Amazon can chain more than one of these back-to-back (seen:
+    make-it-right, then a separate manufacturer-support page) and both use the
+    same "Continue to return options" button text, so loop until it's gone.
 
     Detected by DOM presence of a visible "Continue to return options" button,
     not by text snippet (the first 400 chars of body text are navigation,
     skip-links, and search-box chrome)."""
-    has_button = js(r"""
-    (() => {
-      const all = Array.from(document.querySelectorAll('a, button, span, div'));
-      return all.some(x => (x.innerText || '').trim() === 'Continue to return options' && x.offsetParent);
-    })()
-    """)
-    if has_button:
+    for _ in range(3):
+        has_button = js(r"""
+        (() => {
+          const all = Array.from(document.querySelectorAll('a, button, span, div'));
+          return all.some(x => (x.innerText || '').trim() === 'Continue to return options' && x.offsetParent);
+        })()
+        """)
+        if not has_button:
+            return
         if not _click_visible_text("Continue to return options"):
-            raise fail("Could not dismiss 'How can we make it right?' upsell.", "make_it_right_stuck")
+            raise fail("Could not dismiss product-support upsell.", "make_it_right_stuck")
         wait_for_load(timeout=15)
         wait(1.5)
 
@@ -418,14 +489,18 @@ def _select_refund_original_payment() -> None:
     Visa/Mastercard ending ...'. Click the card/original-payment option.
     """
     # Click the original-payment-method link/radio. Match anything starting with
-    # "Refund to your" followed by a card brand keyword.
+    # "Refund to your" followed by a card brand keyword. Restrict to <a>/<button>
+    # (not span/div) — querySelectorAll returns ancestors before descendants in
+    # document order, so a wrapping <div> around the real <a> would otherwise
+    # match first, and its collapsed/zero-size bounding rect sends the coord
+    # click to a bogus location (e.g. off into an unrelated top-of-page widget).
     js_fn = r"""
       (function() {
-        const all = Array.from(document.querySelectorAll('a, button, span, div'));
+        const all = Array.from(document.querySelectorAll('a, button'));
         return all.find(el => {
           const t = (el.innerText || '').trim();
-          return /^Refund to your (Visa|Mastercard|Amex|American Express|Discover|debit|credit|card)/i.test(t)
-              && el.offsetParent && el.children.length < 3;
+          return /refund to your (Visa|Mastercard|Amex|American Express|Discover|debit|credit|card)/i.test(t)
+              && el.offsetParent;
         }) || null;
       })()
     """
@@ -495,7 +570,50 @@ def _select_free_whitelisted_method() -> str:
     if not clicked:
         raise fail("No free whitelisted return method available on this return.", "no_free_whitelist")
     wait(0.5)
+    _handle_dropoff_location_picker()
     return chosen or "unknown"
+
+
+def _handle_dropoff_location_picker() -> bool:
+    """Some free methods (FedEx Office, The UPS Store, ...) show a yellow
+    "Choose dropoff location" pill after being selected. Until a location is
+    picked, "Confirm your return" stays disabled — proceeding without
+    handling this leaves the confirm click to land on a non-functional
+    button, or misfire onto whatever's underneath.
+
+    Opens the picker, and clicks "Dropoff here" on the top (closest, i.e.
+    "Recommended"-sorted first) result. Returns True if the picker was
+    present and handled."""
+    has_picker = js(r"""
+    (() => {
+      const all = Array.from(document.querySelectorAll('a, button, span, div'));
+      return all.some(el => (el.innerText || '').trim() === 'Choose dropoff location' && el.offsetParent);
+    })()
+    """)
+    if not has_picker:
+        return False
+    if not _click_visible_text("Choose dropoff location"):
+        raise fail("Could not open dropoff location picker.", "dropoff_picker_open_failed")
+    wait(1.0)
+    # The modal lists locations sorted nearest-first ("Recommended" filter is
+    # the default). Multiple "Dropoff here" buttons exist, one per listed
+    # location — take the first in visual (top-to-bottom) order, i.e. the
+    # closest one, not just "the deepest DOM match" (which has no relation
+    # to list order when there are many sibling matches).
+    js_fn = r"""
+      (function() {
+        const btns = Array.from(document.querySelectorAll('a, button, span, div')).filter(el =>
+          (el.innerText || '').trim() === 'Dropoff here' && el.offsetParent && el.children.length < 4
+        );
+        if (!btns.length) return null;
+        btns.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        return btns[0];
+      })()
+    """
+    if not _coord_click_first_visible(js_fn, "dropoff_here_closest"):
+        raise fail("Could not select a dropoff location from the picker.", "dropoff_picker_select_failed")
+    wait(1.0)
+    return True
 
 
 # ---------- Step 8: confirm (with modal handling) ----------
@@ -619,6 +737,8 @@ def process_return(
             result["notes"].append("Return window closed or item not eligible.")
             result["screenshot"] = debug_screenshot("not_eligible")
             return result
+
+        _handle_quantity_picker()
 
         if _select_item_by_name(item_name):
             if not _click_rex_continue("itemSelectionContinueClicked"):

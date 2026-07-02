@@ -6,16 +6,41 @@ from pathlib import Path
 # Imports from browser-harness helpers (pre-loaded by `browser-harness` CLI).
 # When this module is imported inside a `browser-harness <<PY` heredoc, these
 # names resolve to the harness helpers via globals.
+#
+# Current browser-harness releases inject helpers straight into the heredoc's
+# exec() globals rather than exposing an importable `helpers` module, so
+# `from helpers import ...` raises ImportError and silently falls through to
+# the None fallback below — breaking every call site. Recover by pulling the
+# same names out of the `browser_harness.run` module globals (that's the
+# namespace `exec(code, globals())` runs the heredoc in — NOT `__main__`,
+# since the CLI entry point wraps this module rather than being it), under
+# whatever name the running browser-harness version uses.
 try:
     from helpers import (  # noqa: F401  — resolved at heredoc exec time
         cdp, js, click, type_text, press_key, scroll, screenshot,
         page_info, goto, new_tab, wait, wait_for_load, list_tabs,
         current_tab, switch_tab, ensure_real_tab,
     )
-except ImportError:  # pragma: no cover — only triggers outside the heredoc
-    cdp = js = click = type_text = press_key = scroll = screenshot = None
-    page_info = goto = new_tab = wait = wait_for_load = list_tabs = None
-    current_tab = switch_tab = ensure_real_tab = None
+except ImportError:
+    import sys
+    _g = sys.modules.get("browser_harness.run") or sys.modules.get("__main__")
+    _g = vars(_g) if _g else {}
+    cdp = _g.get("cdp")
+    js = _g.get("js")
+    click = _g.get("click") or _g.get("click_at_xy")
+    type_text = _g.get("type_text")
+    press_key = _g.get("press_key")
+    scroll = _g.get("scroll")
+    screenshot = _g.get("screenshot") or _g.get("capture_screenshot")
+    page_info = _g.get("page_info")
+    goto = _g.get("goto") or _g.get("goto_url")
+    new_tab = _g.get("new_tab")
+    wait = _g.get("wait")
+    wait_for_load = _g.get("wait_for_load")
+    list_tabs = _g.get("list_tabs")
+    current_tab = _g.get("current_tab")
+    switch_tab = _g.get("switch_tab")
+    ensure_real_tab = _g.get("ensure_real_tab")
 
 
 HOME_URL = "https://www.amazon.com"
